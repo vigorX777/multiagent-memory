@@ -1,0 +1,10 @@
+#!/bin/zsh -f
+set -eu
+umask 077
+root=${0:A:h:h}
+py="$HOME/.local/share/agent-memory/.venv/bin/python"
+if [[ ${1:-} == mcp ]]; then
+    (( $# == 1 )) || { echo "usage: agent-memory mcp" >&2; exit 2; }
+    exec "$py" -B "$root/scripts/history_mcp.py"
+fi
+exec "$py" -B "$root/scripts/history.py" "$@"

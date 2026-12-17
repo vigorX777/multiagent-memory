@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>@LABEL@</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>AGENT_MEMORY_LAUNCHD</key>
+		<string>1</string>
+		<key>HOME</key>
+		<string>@HOME@</string>
+		<key>NO_PROXY</key>
+		<string>localhost,127.0.0.1,::1,*.local</string>
+		<key>PATH</key>
+		<string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>no_proxy</key>
+		<string>localhost,127.0.0.1,::1,*.local</string>
+	</dict>
+	<key>Label</key>
+	<string>@LABEL@</string>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@HOME@/Applications/AgentMemoryLauncher.app/Contents/MacOS/AgentMemoryLauncher</string>
+		<string>--repo</string>
+		<string>@HOME@/.local/share/agent-memory</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/.local/share/agent-memory/logs/launchd.err.log</string>
+	<key>StandardOutPath</key>
+	<string>@HOME@/.local/share/agent-memory/logs/launchd.out.log</string>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Hour</key>
+		<integer>3</integer>
+		<key>Minute</key>
+		<integer>30</integer>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>@HOME@/.local/share/agent-memory</string>
+</dict>
+</plist>

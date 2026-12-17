@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+logs/
+staging/
+*.sqlite*
+*.partial
+history-report.json
+runs.jsonl
