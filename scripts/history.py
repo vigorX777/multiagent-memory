@@ -7,6 +7,7 @@ from datetime import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -355,8 +356,107 @@ def sync(database=DATABASE,baseline=0,retry=False):
 
 
 
+def tokenize(query):
+    """Split a search string into up to 8 unique lowercase terms."""
+    seen, tokens = set(), []
+    for part in (query or '').strip().split():
+        low = part.lower()
+        if low not in seen:
+            seen.add(low)
+            tokens.append(low)
+            if len(tokens) >= 8:
+                break
+    return tokens
+
+
+def parse_bound(value, end=False):
+    """Parse an optional numeric epoch or ISO date/datetime filter bound."""
+    if value is None or value == '':
+        return None
+    if isinstance(value, bool):
+        raise ValueError('invalid time bound')
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    dt = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    ts = dt.timestamp()
+    if end and re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+        ts += 86399.999
+    return ts
+
+
+def project_label(cwd):
+    """Return the trailing two path segments of a working directory."""
+    parts = [p for p in re.split(r'[\\/]+', (cwd or '').strip()) if p]
+    return '/'.join(parts[-2:]) if parts else ''
+
+
+def best_snippet(body, tokens, window=220):
+    """Select the body window covering the most distinct/frequent query tokens."""
+    if not tokens or not body:
+        return 0, body[:window]
+    low = body.lower()
+    positions = []
+    for tok in tokens:
+        idx, count = 0, 0
+        while count < 15:
+            pos = low.find(tok, idx)
+            if pos < 0:
+                break
+            positions.append(pos)
+            idx = pos + max(1, len(tok))
+            count += 1
+    if not positions:
+        return 0, body[:window]
+    best_key, best_start = (-1, -1, -1), 0
+    seen_starts = set()
+    for pos in positions:
+        start = max(0, pos - 60)
+        if start in seen_starts:
+            continue
+        seen_starts.add(start)
+        chunk = low[start:start + window]
+        distinct = 0
+        hits = 0
+        for tok in tokens:
+            c = chunk.count(tok)
+            if c:
+                distinct += 1
+                hits += c
+        key = (distinct, hits, -start)
+        if key > best_key:
+            best_key, best_start = key, start
+    return best_start, body[best_start:best_start + window]
+
+
+def score_hit(title, cwd, body, updated, tokens, now):
+    """Compute (matched_terms, relevance_score, total_hits) for a search hit."""
+    tl = (title or '').lower()
+    cl = (cwd or '').lower()
+    bl = (body or '').lower()
+    matched = 0
+    score = 0.0
+    total_hits = 0
+    for tok in tokens:
+        in_t = tok in tl
+        in_c = tok in cl
+        b_cnt = bl.count(tok)
+        if in_t or in_c or b_cnt:
+            matched += 1
+        score += (8.0 if in_t else 0.0) + (5.0 if in_c else 0.0) + (2.5 * math.log1p(min(b_cnt, 50)))
+        total_hits += b_cnt + (1 if in_t else 0) + (1 if in_c else 0)
+    age_days = max(0.0, (now - float(updated or 0)) / 86400.0)
+    score += 3.0 / (1.0 + age_days / 30.0)
+    return matched, round(score, 4), total_hits
+
+
 def lookup(db, args):
     where,params=[],[]
+    match = getattr(args, 'match', 'all') or 'all'
+    if match not in ('all', 'any'):
+        raise ValueError('invalid match')
     if args.agent:
         where.append('agent=?')
         params.append(args.agent)
@@ -371,29 +471,67 @@ def lookup(db, args):
         if getattr(args, 'variant', None) is not None:
             where.append('rowid=?')
             params.append(args.variant)
-    elif args.value:
-        where.append("(instr(lower(title),lower(?)) OR instr(lower(body),lower(?)))")
-        params.extend([args.value,args.value])
+        tokens = []
+    else:
+        project = (getattr(args, 'project', '') or '').strip()
+        if project:
+            where.append('instr(lower(cwd),lower(?))')
+            params.append(project)
+        days = getattr(args, 'days', None)
+        since_ts = parse_bound(getattr(args, 'since', None), end=False)
+        if days is not None:
+            since_days = time.time() - int(days) * 86400
+            since_ts = max(since_ts, since_days) if since_ts is not None else since_days
+        if since_ts is not None:
+            where.append('updated>=?')
+            params.append(since_ts)
+        until_ts = parse_bound(getattr(args, 'until', None), end=True)
+        if until_ts is not None:
+            where.append('updated<=?')
+            params.append(until_ts)
+        tokens = tokenize(args.value or '')
+        if tokens:
+            clauses = ['(instr(lower(title),?) OR instr(lower(cwd),?) OR instr(lower(body),?))' for _ in tokens]
+            if match == 'all':
+                where.extend(clauses)
+            else:
+                where.append('(' + ' OR '.join(clauses) + ')')
+            for tok in tokens:
+                params.extend([tok, tok, tok])
     sql = 'SELECT rowid AS variant,* FROM records AS r' + (' WHERE '+' AND '.join(where) if where else '')
     if args.source:
         sql += (' AND ' if where else ' WHERE ')+'source=?'
         params.append(args.source)
     sql += ' ORDER BY '+ORDER
+    now = time.time()
     seen={}
     for row in db.execute(sql,params):
         if row['id'] in seen:
             continue
         result = {k:row[k] for k in ('id','variant','agent','source','scope','bot','title','updated')}
+        date = datetime.fromtimestamp(row['updated']).strftime('%Y-%m-%d') if row['updated'] else ''
+        proj = project_label(row['cwd'])
         if args.command=='read':
             result.update(native=row['native'],origin=row['location'],metadata=json.loads(row['metadata']),
+                          date=date,project=proj,
                           length=len(row['body']),text=row['body'][args.offset:args.offset+args.chars])
             return result
-        pos = max(0,row['body'].lower().find(args.value.lower())-60)
-        result.update(offset=pos, snippet=row['body'][pos:pos+180])
+        pos, snip = best_snippet(row['body'], tokens)
+        if tokens:
+            matched, score, hits = score_hit(row['title'], row['cwd'], row['body'], row['updated'], tokens, now)
+            rank = (matched, score, row['updated'])
+        else:
+            matched, score, hits = 0, 0.0, 0
+            rank = (0, 0.0, row['updated'])
+        result.update(offset=pos, snippet=snip, cwd=row['cwd'], project=proj,
+                      date=date, matched=matched, hits=hits, _rank=rank)
         seen[row['id']]=result
     if args.command=='read':
         raise SystemExit('会话不存在或当前查询范围不含该记录')
-    return sorted(seen.values(),key=lambda x:x['updated'],reverse=True)[:args.limit]
+    ranked = sorted(seen.values(),key=lambda x:x['_rank'],reverse=True)[:args.limit]
+    for item in ranked:
+        item.pop('_rank', None)
+    return ranked
 
 
 def stats(db, directory):
@@ -426,7 +564,15 @@ def main():
             sub.add_argument('--retry-unavailable',action='store_true')
         if name in ('sync','stats'):
             continue
-        sub.add_argument('value')
+        if name=='read':
+            sub.add_argument('value')
+        else:
+            sub.add_argument('value',nargs='?',default='')
+            sub.add_argument('--project',default='')
+            sub.add_argument('--days',type=int,default=None)
+            sub.add_argument('--since',default='')
+            sub.add_argument('--until',default='')
+            sub.add_argument('--match',choices=['all','any'],default='all')
         sub.add_argument('--agent')
         sub.add_argument('--bot',help='Bot 目录名，如 skill')
         sub.add_argument('--include-scoped',action='store_true',help='经授权查询 Bot、Worker、分支及自动化会话')

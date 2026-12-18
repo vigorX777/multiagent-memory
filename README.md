@@ -2,7 +2,7 @@
 
 轻量级本机跨 Agent 会话历史归档工具与只读 MCP 服务。
 
-- **极简无依赖包袱**：核心运行代码约 700 行 Python，零常驻内存服务、零 LLM 摘要调用、零向量数据库。
+- **极简无依赖包袱**：核心运行代码约 900 行纯 Python，零常驻内存服务、零 LLM 摘要调用、零向量数据库。
 - **代码与数据分离**：源码可随时移动或重建；数据库、运行环境、日志与锁集中存放在 `~/.local/share/agent-memory/`。
 - **安全与权限边界**：仅提取用户与助手的可见文本（过滤工具调用、思考块与上下文注入），内置凭证脱敏，严格区分共享会话与受限会话（Worker / Bot / 自动化 / 私有目录）。
 
@@ -24,7 +24,7 @@ flowchart TD
     F --> G[("history.sqlite (0600)")]
 
     G --> H["CLI: agent-memory stats / search / read"]
-    G --> I["只读 MCP: ov_history_search / ov_history_read"]
+    G --> I["只读 MCP: memory_search / memory_read"]
 ```
 
 ---
@@ -47,7 +47,7 @@ multiagent-memory/
 │   └── agent-memory              # 统一 CLI / MCP 入口（建议软链至 ~/.local/bin/agent-memory）
 ├── scripts/
 │   ├── history.py                # 核心同步、分级、归并、SQLite 存储与 CLI
-│   ├── history_mcp.py            # 只读 MCP Server (ov-history: ov_history_search / ov_history_read)
+│   ├── history_mcp.py            # 只读 MCP Server (agent-memory: memory_search / memory_read)
 │   ├── magpie_source.py          # Magpie Sessions 增量清单、无限分页与权限检查适配器
 │   ├── dsh_export.py             # DSH 压缩会话 (.jsonl.zstd) 纯文本解析器
 │   ├── digest_redact.py          # 通用凭证与密钥脱敏器
@@ -79,9 +79,8 @@ mkdir -p "$HOME/.local/bin" "$data/scripts" "$data/logs"
 uv venv --python 3.13 "$data/.venv"
 uv pip install --python "$data/.venv/bin/python" -r pyproject.toml
 
-# 2. 注册统一命令行入口（兼容别名 ov-history）
+# 2. 注册统一命令行入口
 ln -s "$PWD/bin/agent-memory" "$HOME/.local/bin/agent-memory"
-ln -s agent-memory "$HOME/.local/bin/ov-history"
 
 # 3. 首次空机显式初始化数据库（已有数据库时禁止执行）
 agent-memory sync --init
@@ -101,8 +100,10 @@ AGENT_MEMORY_PRIVATE_ROOTS="PrivateVault:Finance" agent-memory sync
 # 查看归并存量、最近运行状态与来源缺口
 agent-memory stats
 
-# 搜索共享历史（仅限 general 范围）
-agent-memory search "关键词" --agent codex --limit 5
+# 搜索共享历史（仅限 general 范围，支持多词、项目目录与时间过滤）
+agent-memory search "词1 词2" --project my-repo --days 30 --limit 5
+agent-memory search "同义词A 同义词B" --match any --since 2026-01-01 --until 2026-01-31 --agent codex
+agent-memory search --project my-repo --days 7   # 空关键词列出近期匹配标题
 
 # 按 search 返回的 id、variant、offset 回读原文片段
 agent-memory read "<20-char-id>" --variant <variant> --offset 0 --chars 1800
@@ -124,16 +125,16 @@ agent-memory search "关键词" --include-scoped
 
 ## 接入 MCP（只读历史检索）
 
-服务端标识为 `ov-history`，仅暴露两个只读工具，不接受任意路径、自定义数据库或放宽作用域参数：
+服务端标识为 `agent-memory`，仅暴露两个只读工具，不接受任意路径、自定义数据库或放宽作用域参数：
 
-- `ov_history_search(keyword, agent="", limit=5)`
-- `ov_history_read(id, variant=None, offset=0, chars=1800)`（单次上限 4000 字）
+- `memory_search(keyword="", agent="", project="", days=None, since="", until="", match="all", limit=5)`（支持空关键词浏览、多词 AND/OR 与项目/时间筛选，返回 1–20 条）
+- `memory_read(id, variant=None, offset=0, chars=1800)`（单次上限 4000 字）
 
 各客户端只需配置 stdio MCP 指向本机统一入口：
 
 ```json
 {
-  "ov-history": {
+  "agent-memory": {
     "type": "stdio",
     "command": "/ABSOLUTE/PATH/TO/.local/bin/agent-memory",
     "args": ["mcp"]

@@ -113,3 +113,60 @@ class ArchiveTests(unittest.TestCase):
         with patch.dict(os.environ, {'AGENT_MEMORY_PRIVATE_ROOTS': 'Finance'}):
             h.migrate(self.db)
         self.assertFalse(self.query())
+
+    def test_multitoken_filters_ranking_and_scope(self):
+        import time as tmod
+        now = tmod.time()
+        def seed(native, title, cwd, body, updated, scope='general'):
+            key = ('codex', native)
+            h.put(self.db, key, 'magpie', 'codex:' + native, 'fp',
+                  {'agent': 'codex', 'title': title, 'cwd': cwd},
+                  [('user', body)], updated)
+            if scope != 'general':
+                self.db.execute("UPDATE records SET scope=? WHERE id=?", (scope, h.record_id(key)))
+
+        # Multi-token across title + cwd + body (separated, out of order), with dense snippet later in body.
+        long_pad = '无关前缀填充段落 ' * 25
+        seed('s1', 'Grafana 迁移复盘', '/tmp/projects/alpha-observability',
+             long_pad + '先做基线对比，之后完成 网关 仪表盘 迁移 验收并核对参数。', now - 10 * 86400)
+        # Fresher single-mention passing note should rank below richer match.
+        seed('s2', '日常杂项记录', '/tmp/projects/beta',
+             '昨天顺带提过一次 网关，其余时间在查别的配置。', now - 86400)
+        # Synonym-only match (only one of two terms).
+        seed('s3', 'Dashboard 升级', '/tmp/projects/gamma',
+             '完成 迁移 灰度切换。', now - 2 * 86400)
+        # Restricted worker/bot/private sessions must stay blocked under all filter modes.
+        seed('w1', 'Grafana 迁移', '/tmp/projects/alpha-observability',
+             '网关 迁移 worker 内部执行细节', now - 60, scope='worker')
+
+        hits = self.query(value='迁移 alpha 网关')
+        self.assertEqual([x['title'] for x in hits], ['Grafana 迁移复盘'])
+        self.assertEqual(hits[0]['project'], 'projects/alpha-observability')
+        self.assertEqual(hits[0]['matched'], 3)
+        self.assertIn('网关', hits[0]['snippet'])
+        self.assertIn('迁移', hits[0]['snippet'])
+        self.assertGreater(hits[0]['offset'], 0)
+
+        # Synonym fallback (match='any') ranks multi-term matches ahead of single-term fresher hits.
+        any_hits = self.query(value='网关 迁移', match='any')
+        self.assertEqual(len(any_hits), 3)
+        self.assertEqual(any_hits[0]['title'], 'Grafana 迁移复盘')
+        self.assertEqual(any_hits[0]['matched'], 2)
+
+        # Project + days + empty keyword recent browse still excludes restricted records.
+        proj_hits = self.query(value='', project='alpha-observability', days=30)
+        self.assertEqual([x['title'] for x in proj_hits], ['Grafana 迁移复盘'])
+
+        # Inclusive YYYY-MM-DD until bound.
+        d1 = tmod.strftime('%Y-%m-%d', tmod.localtime(now - 2 * 86400))
+        d2 = tmod.strftime('%Y-%m-%d', tmod.localtime(now - 86400))
+        bounded = self.query(value='', since=d1, until=d2)
+        titles = {x['title'] for x in bounded}
+        self.assertEqual(titles, {'日常杂项记录', 'Dashboard 升级'})
+        self.assertNotIn('Grafana 迁移', titles)
+
+        # Restricted exact variant remains denied.
+        w_id = h.record_id(('codex', 'w1'))
+        w_var = self.db.execute("SELECT rowid FROM records WHERE id=?", (w_id,)).fetchone()[0]
+        with self.assertRaises(SystemExit):
+            self.query('read', w_id, variant=w_var)

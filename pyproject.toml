@@ -1,6 +1,6 @@
 [project]
 name = "multiagent-memory"
-version = "1.0.0"
+version = "1.1.0"
 description = "Lightweight local cross-agent conversation archive (SQLite) and read-only MCP server"
 requires-python = ">=3.13"
 dependencies = ["mcp==1.30.0"]
